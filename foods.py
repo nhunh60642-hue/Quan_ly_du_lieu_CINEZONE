@@ -1,3 +1,4 @@
+##TẢI VỀ BỎ CHỮ S TRONG TÊN FILE LÀ CHẠY DC NHA, ĐỂ THÀNH FOOD.PY LÀ CHẠY ĐƯỢC DO BAN ĐẦU FILE GỐC TÊN NÓ GIỐNG NHAU TẢI LÊN BỊ TRUNG NÊN PHẢI ĐỔI TÊN HJHJ
 """SV4 — Bán hàng và kinh doanh bắp nước.
 Mỗi hàm trả về pandas.DataFrame; tự viết SQL theo phiếu câu hỏi.
 Không đổi tên hàm hoặc chữ ký hàm khi tích hợp.
