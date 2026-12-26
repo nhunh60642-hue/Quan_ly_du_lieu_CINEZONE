@@ -1,738 +1,331 @@
-"""SV4 — Bán hàng và kinh doanh bắp nước.
-Mỗi hàm trả về pandas.DataFrame; tự viết SQL theo phiếu câu hỏi.
-Không đổi tên hàm hoặc chữ ký hàm khi tích hợp.
+"""SV4 — CRUD MATHANGDOAN, CHITIETDOAN (CINEZONE MIS).
+
+Tab 2 dùng metadata và HANDLERS có sẵn để đọc/tìm kiếm và gọi hàm ghi.
+Không thay đổi khóa chính, không sửa trực tiếp dữ liệu đã thanh toán/lịch sử.
+Mọi thao tác ghi dùng Database.transaction() của nhóm và tham số %s.
 """
-from ..contracts import Report, pending
+from decimal import Decimal, InvalidOperation
 
 
-def report_01(db, filters):
-    # Cau 4.1: Xep hang mat hang theo so phan ban
-
-    where_sql, params = filters.screening_where("s", "d")
-
-    sql = f"""
-        SELECT
-            m.TenMatHang,
-            SUM(c.SoLuong) AS TongSoPhanBan,
-            COUNT(DISTINCT c.MaDon) AS SoDon,
-            ROUND(
-                SUM(c.SoLuong) /
-                NULLIF(COUNT(DISTINCT c.MaDon), 0),
-                2
-            ) AS SoPhanTrungBinhMoiDon,
-            m.MaMatHang,
-            m.LoaiMatHang
-        FROM MATHANGDOAN m
-        JOIN CHITIETDOAN c
-            ON m.MaMatHang = c.MaMatHang
-        JOIN DONDATVE d
-            ON c.MaDon = d.MaDon
-        JOIN SUATCHIEU s
-            ON d.MaSuat = s.MaSuat
-        WHERE d.TrangThai IN ('Đã thanh toán', 'Hoàn tất')
-            AND {where_sql}
-        GROUP BY
-            m.MaMatHang,
-            m.TenMatHang,
-            m.LoaiMatHang
-        ORDER BY
-            TongSoPhanBan DESC,
-            SoDon DESC
-    """
-
-    return db.query(sql, params)
-
-def report_02(db, filters):
-    # Cau 4.2: Cac cap mat hang thuong duoc mua cung nhau
-
-    where_sql, params = filters.screening_where("s", "d")
-
-    sql = f"""
-        SELECT
-            CONCAT(
-                m1.TenMatHang, ' + ', m2.TenMatHang
-            ) AS CapMatHang,
-            COUNT(DISTINCT c1.MaDon) AS SoDonMuaCung,
-            m1.MaMatHang AS MaMatHang1,
-            m1.TenMatHang AS TenMatHang1,
-            m2.MaMatHang AS MaMatHang2,
-            m2.TenMatHang AS TenMatHang2
-        FROM CHITIETDOAN c1
-        JOIN CHITIETDOAN c2
-            ON c1.MaDon = c2.MaDon
-            AND c1.MaMatHang < c2.MaMatHang
-        JOIN MATHANGDOAN m1
-            ON c1.MaMatHang = m1.MaMatHang
-        JOIN MATHANGDOAN m2
-            ON c2.MaMatHang = m2.MaMatHang
-        JOIN DONDATVE d
-            ON c1.MaDon = d.MaDon
-        JOIN SUATCHIEU s
-            ON d.MaSuat = s.MaSuat
-        WHERE d.TrangThai IN ('Đã thanh toán', 'Hoàn tất')
-            AND {where_sql}
-        GROUP BY
-            m1.MaMatHang,
-            m1.TenMatHang,
-            m2.MaMatHang,
-            m2.TenMatHang
-        ORDER BY
-            SoDonMuaCung DESC,
-            m1.MaMatHang,
-            m2.MaMatHang
-        LIMIT 15
-    """
-
-    return db.query(sql, params)
+LOAI_MAT_HANG = ("Bắp", "Nước", "Combo", "Khác")
+TRANG_THAI_MAT_HANG = ("Đang bán", "Ngừng bán")
+TRANG_THAI_DON_CHO_PHEP = ("Nháp", "Đang giữ ghế", "Chờ thanh toán")
+MAX_TIEN = 999_999_999_999  # DECIMAL(12,0)
+MAX_SO_LUONG = 32767       # SMALLINT có dấu
 
 
+def _text(values, field, max_len):
+    value = values.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field}: không được để trống.")
+    value = value.strip()
+    if len(value) > max_len:
+        raise ValueError(f"{field}: tối đa {max_len} ký tự.")
+    return value
 
-def report_03(db, filters):
-    # Cau 4.3: Ty le mua bap nuoc
-    # theo nhom so ve va the loai phim
 
-    where_sql, params = filters.screening_where("s", "d")
+def _integer(value, label, maximum):
+    """Nhận số nguyên dương, không làm tròn hoặc cắt phần thập phân."""
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError(f"{label}: phải là số nguyên dương.") from None
+    if (not number.is_finite() or number != number.to_integral_value()
+            or not 1 <= number <= maximum):
+        raise ValueError(f"{label}: phải là số nguyên từ 1 đến {maximum:,}.")
+    return int(number)
 
-    sql = f"""
-        WITH ThongKeDon AS (
-            SELECT
-                d.MaDon,
-                s.MaPhim,
-                COUNT(DISTINCT v.MaVe) AS SoVe,
-                CASE
-                    WHEN EXISTS (
-                        SELECT 1
-                        FROM CHITIETDOAN c
-                        WHERE c.MaDon = d.MaDon
-                    ) THEN 1
-                    ELSE 0
-                END AS CoMuaDoAn
-            FROM DONDATVE d
-            JOIN VEXEMPHIM v
-                ON d.MaDon = v.MaDon
-            JOIN SUATCHIEU s
-                ON d.MaSuat = s.MaSuat
-            WHERE d.TrangThai IN ('Đã thanh toán', 'Hoàn tất')
-                AND v.TrangThai IN ('Chưa sử dụng', 'Đã sử dụng')
-                AND {where_sql}
-            GROUP BY
-                d.MaDon,
-                s.MaPhim
+
+def _original_keys(original, values=None):
+    """CHITIETDOAN có khóa ghép; lấy khóa từ dòng gốc khi sửa/xóa."""
+    if original is None:
+        raise ValueError("Hãy chọn một dòng chi tiết đồ ăn trước.")
+    keys = (_text(original, "MaDon", 15),
+            _text(original, "MaMatHang", 10))
+    if values is not None:
+        supplied = (_text(values, "MaDon", 15),
+                    _text(values, "MaMatHang", 10))
+        if supplied != keys:
+            raise ValueError("Không được thay đổi MaDon hoặc MaMatHang.")
+    return keys
+
+
+def _original_product_key(original, values=None):
+    if original is None:
+        raise ValueError("Hãy chọn một mặt hàng trước.")
+    ma = _text(original, "MaMatHang", 10)
+    if values is not None and _text(values, "MaMatHang", 10) != ma:
+        raise ValueError("Không được thay đổi MaMatHang.")
+    return ma
+
+
+def _product_fields(values):
+    ten = _text(values, "TenMatHang", 100)
+    loai = _text(values, "LoaiMatHang", 20)
+    gia = _integer(values.get("DonGia"), "Đơn giá (VND)", MAX_TIEN)
+    trang_thai = _text(values, "TrangThai", 20)
+    if loai not in LOAI_MAT_HANG:
+        raise ValueError("Loại mặt hàng phải là Bắp, Nước, Combo hoặc Khác.")
+    if trang_thai not in TRANG_THAI_MAT_HANG:
+        raise ValueError("Trạng thái phải là Đang bán hoặc Ngừng bán.")
+    return ten, loai, gia, trang_thai
+
+
+def _lock_product(cursor, ma):
+    cursor.execute(
+        """SELECT TenMatHang, LoaiMatHang, DonGia, TrangThai
+           FROM MATHANGDOAN WHERE MaMatHang = %s FOR UPDATE""",
+        (ma,),
+    )
+    return cursor.fetchone()
+
+
+def _product_referenced(cursor, ma):
+    cursor.execute(
+        """SELECT MaDon FROM CHITIETDOAN
+           WHERE MaMatHang = %s LIMIT 1 FOR UPDATE""",
+        (ma,),
+    )
+    return cursor.fetchone() is not None
+
+
+# ===== MATHANGDOAN — danh mục mặt hàng =====
+
+def insert_mathangdoan(db, values, original):
+    ma = _text(values, "MaMatHang", 10)
+    fields = _product_fields(values)
+    with db.transaction() as cursor:
+        if _lock_product(cursor, ma) is not None:
+            raise ValueError("Mã mặt hàng đã tồn tại.")
+        cursor.execute(
+            """INSERT INTO MATHANGDOAN
+               (MaMatHang, TenMatHang, LoaiMatHang, DonGia, TrangThai)
+               VALUES (%s, %s, %s, %s, %s)""",
+            (ma, *fields),
         )
 
-        SELECT
-            t.TenTheLoai,
 
-            ROUND(
-                100.0 * SUM(
-                    CASE WHEN k.SoVe = 1
-                        THEN k.CoMuaDoAn ELSE 0 END
-                ) / NULLIF(SUM(
-                    CASE WHEN k.SoVe = 1
-                        THEN 1 ELSE 0 END
-                ), 0), 2
-            ) AS TyLeNhom1Ve,
-
-            ROUND(
-                100.0 * SUM(
-                    CASE WHEN k.SoVe = 2
-                        THEN k.CoMuaDoAn ELSE 0 END
-                ) / NULLIF(SUM(
-                    CASE WHEN k.SoVe = 2
-                        THEN 1 ELSE 0 END
-                ), 0), 2
-            ) AS TyLeNhom2Ve,
-
-            ROUND(
-                100.0 * SUM(
-                    CASE WHEN k.SoVe >= 3
-                        THEN k.CoMuaDoAn ELSE 0 END
-                ) / NULLIF(SUM(
-                    CASE WHEN k.SoVe >= 3
-                        THEN 1 ELSE 0 END
-                ), 0), 2
-            ) AS TyLeNhomTu3Ve
-
-        FROM ThongKeDon k
-        JOIN PHIM p
-            ON k.MaPhim = p.MaPhim
-        JOIN PHIM_THELOAI pt
-            ON p.MaPhim = pt.MaPhim
-        JOIN THELOAI t
-            ON pt.MaTheLoai = t.MaTheLoai
-
-        GROUP BY
-            t.MaTheLoai,
-            t.TenTheLoai
-
-        ORDER BY
-            t.TenTheLoai
-    """
-
-    return db.query(sql, params)
-
-
-def report_04(db, filters):
-    # Cau 4.4: So sanh ty le chon combo
-    # giua don co ghe VIP va don chi co ghe thuong
-
-    where_sql, params = filters.screening_where("s", "d")
-
-    sql = f"""
-        WITH ThongKeDon AS (
-            SELECT
-                d.MaDon,
-
-                CASE
-                    WHEN MAX(
-                        CASE
-                            WHEN lg.TenLoaiGhe = 'VIP'
-                            THEN 1 ELSE 0
-                        END
-                    ) = 1
-                    THEN 'Có ghế VIP'
-                    ELSE 'Chỉ ghế thường'
-                END AS NhomDon,
-
-                COUNT(v.MaVe) AS SoVe,
-
-                SUM(bg.DonGia) AS TongGiaNiemYet,
-
-                CASE
-                    WHEN EXISTS (
-                        SELECT 1
-                        FROM CHITIETDOAN c
-                        JOIN MATHANGDOAN m
-                            ON c.MaMatHang = m.MaMatHang
-                        WHERE c.MaDon = d.MaDon
-                            AND m.LoaiMatHang = 'Combo'
-                    )
-                    THEN 1
-                    ELSE 0
-                END AS CoMuaCombo
-
-            FROM DONDATVE d
-
-            JOIN SUATCHIEU s
-                ON d.MaSuat = s.MaSuat
-
-            JOIN VEXEMPHIM v
-                ON d.MaDon = v.MaDon
-
-            JOIN GHE g
-                ON v.MaGhe = g.MaGhe
-
-            JOIN LOAIGHE lg
-                ON g.MaLoaiGhe = lg.MaLoaiGhe
-
-            JOIN BANGGIAVE bg
-                ON v.MaBangGia = bg.MaBangGia
-
-            WHERE d.TrangThai IN (
-                'Đã thanh toán', 'Hoàn tất'
+def update_mathangdoan(db, values, original):
+    ma = _original_product_key(original, values)
+    ten, loai, gia, trang_thai = _product_fields(values)
+    with db.transaction() as cursor:
+        old = _lock_product(cursor, ma)
+        if old is None:
+            raise ValueError("Mặt hàng không còn tồn tại. Hãy tải lại bảng.")
+        # Giữ nhãn và nhóm của mặt hàng từng phát sinh giao dịch để
+        # báo cáo lịch sử không bị phân loại lại. Giá mới chỉ áp dụng
+        # cho lần thêm món sau; không cập nhật DonGiaChot của đơn cũ.
+        if ((ten, loai) != (old[0], old[1])
+                and _product_referenced(cursor, ma)):
+            raise ValueError(
+                "Mặt hàng đã phát sinh chi tiết đơn: không đổi tên/loại. "
+                "Có thể đổi giá, trạng thái hoặc tạo mã mặt hàng mới."
             )
-                AND v.TrangThai IN (
-                    'Chưa sử dụng', 'Đã sử dụng'
-                )
-                AND {where_sql}
+        cursor.execute(
+            """UPDATE MATHANGDOAN
+               SET TenMatHang = %s, LoaiMatHang = %s, DonGia = %s,
+                   TrangThai = %s
+               WHERE MaMatHang = %s""",
+            (ten, loai, gia, trang_thai, ma),
+        )
 
-            GROUP BY d.MaDon
-            HAVING
-                MAX(CASE
-                    WHEN lg.TenLoaiGhe = 'VIP' THEN 1
-                    ELSE 0
-                END) = 1
-                OR MAX(CASE
-                    WHEN lg.TenLoaiGhe <> 'Thường' THEN 1
-                    ELSE 0
-                END) = 0
+
+def delete_mathangdoan(db, values, original):
+    ma = _original_product_key(original)
+    with db.transaction() as cursor:
+        if _lock_product(cursor, ma) is None:
+            raise ValueError("Mặt hàng không còn tồn tại. Hãy tải lại bảng.")
+        if _product_referenced(cursor, ma):
+            raise ValueError(
+                "Mặt hàng đã được tham chiếu trong CHITIETDOAN. "
+                "Không thể xóa; hãy chuyển trạng thái thành Ngừng bán."
             )
+        cursor.execute("DELETE FROM MATHANGDOAN WHERE MaMatHang = %s", (ma,))
 
-        SELECT
-            NhomDon,
 
-            ROUND(
-                100.0 * SUM(CoMuaCombo) /
-                NULLIF(COUNT(*), 0),
-                2
-            ) AS TyLeChonCombo,
+# ===== CHITIETDOAN — đồ ăn trong đơn chưa thanh toán =====
 
-            COUNT(*) AS TongSoDon,
+def _detail_fields(values):
+    so_luong = _integer(values.get("SoLuong"), "Số lượng", MAX_SO_LUONG)
+    gia = _integer(values.get("DonGiaChot"), "Đơn giá chốt (VND)", MAX_TIEN)
+    # CRUD giỏ hàng không phải chức năng xác nhận giao hàng.
+    if values.get("ThoiDiemGiao") not in (None, ""):
+        raise ValueError("Đơn chưa thanh toán: phải để trống ThoiDiemGiao.")
+    return so_luong, gia
 
-            SUM(CoMuaCombo) AS SoDonMuaCombo,
 
-            ROUND(
-                SUM(TongGiaNiemYet) /
-                NULLIF(SUM(SoVe), 0),
-                2
-            ) AS GiaNiemYetBinhQuan
+def _lock_order(cursor, ma_don):
+    """Khóa đơn trước khi đọc/ghi giỏ hàng; kiểm tra trạng thái liên bảng.
 
-        FROM ThongKeDon
-
-        GROUP BY NhomDon
-
-        ORDER BY NhomDon
+    Trả về tiền vé đang giữ. Không tạo vé hay sự kiện lịch sử mới vì
+    thêm/sửa/xóa đồ ăn không làm thay đổi trạng thái đơn.
     """
+    cursor.execute(
+        """SELECT d.TrangThai, d.HanGiuGhe, d.ThoiDiemDat,
+                  s.TrangThai, s.ThoiGianBatDau, CURRENT_TIMESTAMP
+           FROM DONDATVE d
+           JOIN SUATCHIEU s ON s.MaSuat = d.MaSuat
+           WHERE d.MaDon = %s FOR UPDATE""",
+        (ma_don,),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise ValueError("Mã đơn không tồn tại.")
+    status, han, dat, status_suat, bat_dau, now = row
+    if status not in TRANG_THAI_DON_CHO_PHEP:
+        raise ValueError(
+            "Chỉ sửa đồ ăn của đơn nháp hoặc đơn chưa thanh toán hợp lệ. "
+            "Không sửa đơn đã thanh toán, hoàn tất, hủy hay hết hạn."
+        )
+    if status in ("Đang giữ ghế", "Chờ thanh toán"):
+        if han is None or han <= now:
+            raise ValueError("Đơn đã quá hạn giữ ghế.")
+    if status == "Nháp" and han is not None:
+        raise ValueError("Đơn nháp có hạn giữ ghế không hợp lệ.")
+    if dat > now or status_suat != "Đã lập lịch" or bat_dau <= now:
+        raise ValueError("Đơn hoặc suất chiếu không còn hợp lệ để sửa giỏ hàng.")
 
-    return db.query(sql, params)
+    # Không thay đổi số tiền trong lúc đang xử lý thanh toán hoặc khi
+    # đã phát sinh bất kỳ khoản thanh toán thành công nào.
+    cursor.execute(
+        """SELECT KetQua FROM LANTHANHTOAN
+           WHERE MaDon = %s AND KetQua IN ('Thành công', 'Đang xử lý')
+           LIMIT 1 FOR UPDATE""",
+        (ma_don,),
+    )
+    if cursor.fetchone() is not None:
+        raise ValueError("Đơn đã có thanh toán thành công hoặc đang xử lý.")
+
+    # Quy tắc giống 03_check.sql: sự kiện có MaSuKien lớn nhất là
+    # trạng thái cuối. Không tự thêm sự kiện trùng trạng thái.
+    cursor.execute(
+        """SELECT TrangThaiSau FROM LICHSUTRANGTHAIDON
+           WHERE MaDon = %s ORDER BY MaSuKien DESC LIMIT 1 FOR UPDATE""",
+        (ma_don,),
+    )
+    history = cursor.fetchone()
+    if history is None or history[0] != status:
+        raise ValueError("Lịch sử trạng thái đơn không khớp. Hãy kiểm tra đơn.")
+
+    cursor.execute(
+        """SELECT TrangThai, DonGiaChot FROM VEXEMPHIM
+           WHERE MaDon = %s FOR UPDATE""",
+        (ma_don,),
+    )
+    tickets = cursor.fetchall()
+    if any(t[0] != "Đang giữ" for t in tickets):
+        raise ValueError("Trạng thái vé không phù hợp với đơn chưa thanh toán.")
+    if status != "Nháp" and not tickets:
+        raise ValueError("Đơn đang giữ ghế/chờ thanh toán chưa có vé đang giữ.")
+
+    cursor.execute(
+        """SELECT MaMatHang FROM CHITIETDOAN
+           WHERE MaDon = %s AND ThoiDiemGiao IS NOT NULL
+           LIMIT 1 FOR UPDATE""",
+        (ma_don,),
+    )
+    if cursor.fetchone() is not None:
+        raise ValueError("Đơn có món đã giao; không được sửa giỏ hàng.")
+    return sum(int(t[1]) for t in tickets)
 
 
+def _lock_detail(cursor, keys):
+    cursor.execute(
+        """SELECT SoLuong, DonGiaChot, ThoiDiemGiao FROM CHITIETDOAN
+           WHERE MaDon = %s AND MaMatHang = %s FOR UPDATE""",
+        keys,
+    )
+    return cursor.fetchone()
 
-def report_05(db, filters):
-    # Cau 4.5: Thoi gian giao do an
-    # so voi gio bat dau suat chieu
 
-    where_sql, params = filters.screening_where("s", "d")
+def _sync_total(cursor, ma_don, tien_ve):
+    """Tính lại tổng tiền trên cùng kết nối, tránh nhân dòng vé × đồ ăn."""
+    cursor.execute(
+        """SELECT SoLuong, DonGiaChot FROM CHITIETDOAN
+           WHERE MaDon = %s FOR UPDATE""",
+        (ma_don,),
+    )
+    tien_do_an = sum(int(sl) * int(gia) for sl, gia in cursor.fetchall())
+    tong = tien_ve + tien_do_an
+    if not 0 <= tong <= MAX_TIEN:
+        raise ValueError("Tổng tiền đơn vượt giới hạn DECIMAL(12,0).")
+    cursor.execute(
+        "UPDATE DONDATVE SET TongTien = %s WHERE MaDon = %s",
+        (tong, ma_don),
+    )
 
-    sql = f"""
-        SELECT
-            CONCAT(
-                p.TenPhong, ' - ', m.LoaiMatHang
-            ) AS NhomGiao,
 
-            ROUND(
-                AVG(
-                    TIMESTAMPDIFF(
-                        SECOND,
-                        s.ThoiGianBatDau,
-                        c.ThoiDiemGiao
-                    ) / 60.0
-                ),
-                2
-            ) AS SoPhutChenhLechBinhQuan,
-
-            COUNT(*) AS SoLuotGiao,
-
-            p.TenPhong,
-            m.LoaiMatHang
-
-        FROM CHITIETDOAN c
-
-        JOIN MATHANGDOAN m
-            ON c.MaMatHang = m.MaMatHang
-
-        JOIN DONDATVE d
-            ON c.MaDon = d.MaDon
-
-        JOIN SUATCHIEU s
-            ON d.MaSuat = s.MaSuat
-
-        JOIN PHONGCHIEU p
-            ON s.MaPhong = p.MaPhong
-
-        WHERE c.ThoiDiemGiao IS NOT NULL
-            AND d.TrangThai IN (
-                'Đã thanh toán', 'Hoàn tất'
+def insert_chitietdoan(db, values, original):
+    keys = (_text(values, "MaDon", 15),
+            _text(values, "MaMatHang", 10))
+    so_luong, gia = _detail_fields(values)
+    with db.transaction() as cursor:
+        tien_ve = _lock_order(cursor, keys[0])
+        product = _lock_product(cursor, keys[1])
+        if product is None:
+            raise ValueError("Mã mặt hàng không tồn tại.")
+        if product[3] != "Đang bán":
+            raise ValueError("Mặt hàng đã ngừng bán, không thể thêm vào đơn.")
+        if _lock_detail(cursor, keys) is not None:
+            raise ValueError("Mặt hàng đã có trong đơn. Hãy cập nhật số lượng.")
+        if gia != product[2]:
+            raise ValueError(
+                f"Đơn giá chốt khi thêm phải bằng giá bán hiện tại: {product[2]} VND."
             )
-            AND {where_sql}
-
-        GROUP BY
-            p.MaPhong,
-            p.TenPhong,
-            m.LoaiMatHang
-
-        ORDER BY
-            p.TenPhong,
-            m.LoaiMatHang
-    """
-
-    return db.query(sql, params)
-
-
-def report_06(db, filters):
-    # Cau 4.6: Khach hang mua lai cung mat hang
-
-    where_sql, params = filters.screening_where("s", "d")
-
-    sql = f"""
-        WITH KhachMuaLai AS (
-            SELECT
-                k.MaKhachHang,
-                c.MaMatHang,
-                COUNT(DISTINCT d.MaDon) AS SoDonDaMua
-
-            FROM KHACHHANG k
-
-            JOIN DONDATVE d
-                ON k.MaKhachHang = d.MaKhachHang
-
-            JOIN CHITIETDOAN c
-                ON d.MaDon = c.MaDon
-
-            JOIN SUATCHIEU s
-                ON d.MaSuat = s.MaSuat
-
-            WHERE d.TrangThai IN (
-                'Đã thanh toán', 'Hoàn tất'
-            )
-                AND {where_sql}
-
-            GROUP BY
-                k.MaKhachHang,
-                c.MaMatHang
-
-            HAVING COUNT(DISTINCT d.MaDon) >= 2
+        cursor.execute(
+            """INSERT INTO CHITIETDOAN
+               (MaDon, MaMatHang, SoLuong, DonGiaChot, ThoiDiemGiao)
+               VALUES (%s, %s, %s, %s, NULL)""",
+            (*keys, so_luong, gia),
         )
-
-        SELECT
-            m.TenMatHang,
-            COUNT(DISTINCT k.MaKhachHang) AS SoKhachMuaLai,
-            m.MaMatHang,
-            m.LoaiMatHang
-
-        FROM MATHANGDOAN m
-
-        LEFT JOIN KhachMuaLai k
-            ON m.MaMatHang = k.MaMatHang
-
-        GROUP BY
-            m.MaMatHang,
-            m.TenMatHang,
-            m.LoaiMatHang
-
-        ORDER BY
-            SoKhachMuaLai DESC,
-            m.MaMatHang
-    """
-
-    return db.query(sql, params)
+        _sync_total(cursor, keys[0], tien_ve)
 
 
-
-
-def report_07(db, filters):
-    # Cau 4.7: So phan combo trung binh theo kenh dat ve
-
-    where_sql, params = filters.screening_where("s", "d")
-
-    sql = f"""
-        WITH ThongKeCombo AS (
-            SELECT
-                d.MaDon,
-                d.KenhDatVe,
-
-                SUM(
-                    CASE
-                        WHEN m.LoaiMatHang = 'Combo'
-                        THEN c.SoLuong
-                        ELSE 0
-                    END
-                ) AS SoPhanCombo
-
-            FROM DONDATVE d
-
-            JOIN SUATCHIEU s
-                ON d.MaSuat = s.MaSuat
-
-            JOIN CHITIETDOAN c
-                ON d.MaDon = c.MaDon
-
-            JOIN MATHANGDOAN m
-                ON c.MaMatHang = m.MaMatHang
-
-            WHERE d.TrangThai IN (
-                'Đã thanh toán', 'Hoàn tất'
-            )
-                AND {where_sql}
-
-            GROUP BY
-                d.MaDon,
-                d.KenhDatVe
+def update_chitietdoan(db, values, original):
+    keys = _original_keys(original, values)
+    so_luong, gia = _detail_fields(values)
+    with db.transaction() as cursor:
+        tien_ve = _lock_order(cursor, keys[0])
+        product = _lock_product(cursor, keys[1])
+        if product is None:
+            raise ValueError("Mã mặt hàng không tồn tại.")
+        old = _lock_detail(cursor, keys)
+        if old is None:
+            raise ValueError("Chi tiết không còn tồn tại. Hãy tải lại bảng.")
+        if old[2] is not None:
+            raise ValueError("Không được sửa món đã giao.")
+        if gia != old[1]:
+            raise ValueError("Không được thay đổi đơn giá đã chốt của dòng.")
+        if product[3] != "Đang bán" and so_luong > old[0]:
+            raise ValueError("Mặt hàng ngừng bán: chỉ được giảm số lượng hoặc xóa.")
+        cursor.execute(
+            """UPDATE CHITIETDOAN SET SoLuong = %s
+               WHERE MaDon = %s AND MaMatHang = %s""",
+            (so_luong, *keys),
         )
-
-        SELECT
-            KenhDatVe,
-
-            ROUND(
-                AVG(SoPhanCombo), 2
-            ) AS SoPhanComboTrungBinh,
-
-            COUNT(*) AS SoDonCoDoAn,
-
-            SUM(SoPhanCombo) AS TongSoPhanCombo
-
-        FROM ThongKeCombo
-
-        GROUP BY KenhDatVe
-
-        ORDER BY SoPhanComboTrungBinh DESC
-    """
-
-    return db.query(sql, params)
+        _sync_total(cursor, keys[0], tien_ve)
 
 
-def report_08(db, filters):
-    where_sql, params = filters.screening_where("s", "d")
-
-    sql = f"""
-        WITH ThongKeThanhToan AS (
-            SELECT
-                d.MaDon,
-                t.PhuongThuc,
-
-                CASE
-                    WHEN EXISTS (
-                        SELECT 1
-                        FROM CHITIETDOAN c
-                        JOIN MATHANGDOAN m
-                            ON c.MaMatHang = m.MaMatHang
-                        WHERE c.MaDon = d.MaDon
-                            AND m.LoaiMatHang = 'Combo'
-                    )
-                    THEN 'Có combo'
-                    ELSE 'Chỉ mua mặt hàng lẻ'
-                END AS NhomDon,
-
-                TIMESTAMPDIFF(
-                    SECOND,
-                    t.ThoiDiemBatDau,
-                    t.ThoiDiemKetThuc
-                ) AS SoGiayXuLy
-
-            FROM DONDATVE d
-
-            JOIN SUATCHIEU s
-                ON d.MaSuat = s.MaSuat
-
-            JOIN LANTHANHTOAN t
-                ON d.MaDon = t.MaDon
-
-            WHERE d.TrangThai IN ('Đã thanh toán', 'Hoàn tất')
-                AND t.KetQua = 'Thành công'
-                AND t.ThoiDiemKetThuc IS NOT NULL
-
-                AND EXISTS (
-                    SELECT 1
-                    FROM CHITIETDOAN c
-                    WHERE c.MaDon = d.MaDon
-                )
-
-                AND {where_sql}
+def delete_chitietdoan(db, values, original):
+    keys = _original_keys(original)
+    with db.transaction() as cursor:
+        tien_ve = _lock_order(cursor, keys[0])
+        old = _lock_detail(cursor, keys)
+        if old is None:
+            raise ValueError("Chi tiết không còn tồn tại. Hãy tải lại bảng.")
+        if old[2] is not None:
+            raise ValueError("Không được xóa món đã giao.")
+        cursor.execute(
+            "DELETE FROM CHITIETDOAN WHERE MaDon = %s AND MaMatHang = %s",
+            keys,
         )
-
-        SELECT
-            PhuongThuc,
-
-            ROUND(
-                AVG(
-                    CASE
-                        WHEN NhomDon = 'Có combo'
-                        THEN SoGiayXuLy
-                    END
-                ), 2
-            ) AS ThoiGianTBCoCombo,
-
-            ROUND(
-                AVG(
-                    CASE
-                        WHEN NhomDon = 'Chỉ mua mặt hàng lẻ'
-                        THEN SoGiayXuLy
-                    END
-                ), 2
-            ) AS ThoiGianTBMatHangLe
-
-        FROM ThongKeThanhToan
-
-        GROUP BY PhuongThuc
-
-        ORDER BY PhuongThuc
-    """
-
-    return db.query(sql, params)
-
-def report_09(db, filters):
-    # Cau 4.9: Nhu cau bap nuoc chua chuyen doi
-
-    where_sql, params = filters.screening_where("s", "d")
-
-    sql = f"""
-        WITH LichSuCuoi AS (
-            SELECT
-                MaDon,
-                TrangThaiTruoc,
-                TrangThaiSau,
-                LyDo,
-
-                ROW_NUMBER() OVER (
-                    PARTITION BY MaDon
-                    ORDER BY ThoiDiem DESC, MaSuKien DESC
-                ) AS STT
-
-            FROM LICHSUTRANGTHAIDON
-        ),
-
-        DonChuaThanhToan AS (
-            SELECT
-                d.MaDon,
-                l.TrangThaiSau AS LyDoKetThuc
-
-            FROM DONDATVE d
-
-            JOIN LichSuCuoi l
-                ON d.MaDon = l.MaDon
-                AND l.STT = 1
-
-            JOIN SUATCHIEU s
-                ON d.MaSuat = s.MaSuat
-
-            WHERE d.TrangThai IN ('Đã hủy', 'Hết hạn')
-
-                AND l.TrangThaiSau = d.TrangThai
-
-                AND l.TrangThaiTruoc IN (
-                    'Nháp',
-                    'Đang giữ ghế',
-                    'Chờ thanh toán'
-                )
-
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM LANTHANHTOAN t
-                    WHERE t.MaDon = d.MaDon
-                        AND t.KetQua = 'Thành công'
-                )
-
-                AND ({where_sql})
-        )
-
-        SELECT
-            m.TenMatHang,
-
-            SUM(
-                CASE
-                    WHEN d.LyDoKetThuc = 'Đã hủy'
-                    THEN c.SoLuong
-                    ELSE 0
-                END
-            ) AS SoPhanDonHuy,
-
-            SUM(
-                CASE
-                    WHEN d.LyDoKetThuc = 'Hết hạn'
-                    THEN c.SoLuong
-                    ELSE 0
-                END
-            ) AS SoPhanDonHetHan
-
-        FROM DonChuaThanhToan d
-
-        JOIN CHITIETDOAN c
-            ON d.MaDon = c.MaDon
-
-        JOIN MATHANGDOAN m
-            ON c.MaMatHang = m.MaMatHang
-
-        GROUP BY
-            m.MaMatHang,
-            m.TenMatHang
-
-        ORDER BY
-            SUM(c.SoLuong) DESC,
-            m.MaMatHang
-    """
-
-    return db.query(sql, params)
+        _sync_total(cursor, keys[0], tien_ve)
 
 
-def report_10(db, filters):
-    where, params = filters.screening_where("s", "d")
-
-    sql = f"""
-        WITH GiaoDuDoAn AS (
-            SELECT
-                MaDon,
-                MAX(ThoiDiemGiao) AS ThoiDiemGiaoCuoi
-            FROM CHITIETDOAN
-            GROUP BY MaDon
-            HAVING COUNT(*) = COUNT(ThoiDiemGiao)
-        ),
-
-        SoatVeDauTien AS (
-            SELECT
-                v.MaDon,
-                MIN(l.ThoiDiemSoat) AS ThoiDiemSoatDau
-            FROM VEXEMPHIM v
-            JOIN LUOTSOATVE l
-                ON v.MaVe = l.MaVe
-            WHERE l.KetQua = 'Thành công'
-            GROUP BY v.MaDon
-        ),
-
-        DonDuDieuKien AS (
-            SELECT
-                d.MaDon,
-                d.MaNhanVien,
-
-                CASE
-                    WHEN g.ThoiDiemGiaoCuoi
-                        < sv.ThoiDiemSoatDau
-                    THEN 1
-                    ELSE 0
-                END AS GiaoTruocSoatVe
-
-            FROM DONDATVE d
-
-            JOIN SUATCHIEU s
-                ON d.MaSuat = s.MaSuat
-
-            JOIN GiaoDuDoAn g
-                ON d.MaDon = g.MaDon
-
-            JOIN SoatVeDauTien sv
-                ON d.MaDon = sv.MaDon
-
-            WHERE ({where})
-
-                AND d.KenhDatVe = 'Tại quầy'
-
-                AND d.TrangThai IN (
-                    'Đã thanh toán',
-                    'Hoàn tất'
-                )
-        )
-
-        SELECT
-            n.MaNhanVien,
-
-            ROUND(
-                100.0 * SUM(d.GiaoTruocSoatVe)
-                / NULLIF(COUNT(*), 0),
-                2
-             ) AS TyLeGiaoTruocSoatVe,
-
-            n.HoTen,
-
-            COUNT(*) AS TongSoDonDuDieuKien,
-
-            SUM(d.GiaoTruocSoatVe)
-                AS SoDonGiaoTruocSoatVe
-
-        FROM DonDuDieuKien d
-
-        JOIN NHANVIEN n
-            ON d.MaNhanVien = n.MaNhanVien
-
-        GROUP BY
-            n.MaNhanVien,
-            n.HoTen
-
-        ORDER BY
-            TyLeGiaoTruocSoatVe DESC,
-            n.MaNhanVien
-    """
-
-    return db.query(sql, params)
-
-
-REPORTS = [
-    Report('4.1', 'Xếp hạng mặt hàng theo số phần bán và số đơn khác nhau chứa mặt hàng đó. Mặt hàng nào bán nhiều phần trong ít đơn?', report_01, 'MATHANGDOAN,CHITIETDOAN,DONDATVE', 'Horizontal Bar'),
-    Report('4.2', 'Những cặp mặt hàng khác nhau nào thường xuất hiện cùng một đơn đã thanh toán nhất? Chỉ tính mỗi cặp một lần trong một đơn.', report_02, 'CHITIETDOAN,MATHANGDOAN,DONDATVE', 'Horizontal Bar'),
-    Report('4.3', 'Tỷ lệ đơn có mua bắp nước thay đổi ra sao theo nhóm số vé trong đơn (1, 2, từ 3 vé) và thể loại phim? Mỗi dòng phân tích theo một thể loại.', report_03, 'DONDATVE,VEXEMPHIM,SUATCHIEU,PHIM,PHIM_THELOAI,THELOAI,CHITIETDOAN', 'Grouped Bar'),
-    Report('4.4', 'Các đơn có ít nhất một vé thuộc loại ghế VIP so với đơn chỉ có ghế thường chọn combo với tỷ lệ bao nhiêu? Kèm mức giá niêm yết bình quân của vé.', report_04, 'DONDATVE,VEXEMPHIM,GHE,LOAIGHE,BANGGIAVE,CHITIETDOAN,MATHANGDOAN', 'Horizontal Bar'),
-    Report('4.5', 'Đồ ăn đã giao đủ được giao trước hay sau giờ chiếu bao nhiêu phút, theo phòng và nhóm mặt hàng?', report_05, 'CHITIETDOAN,MATHANGDOAN,DONDATVE,SUATCHIEU,PHONGCHIEU', 'Bar'),
-    Report('4.6', 'Bao nhiêu khách hàng đã mua lại cùng một mặt hàng đồ ăn ở hai đơn thanh toán khác nhau? Mặt hàng nào có nhiều khách mua lại nhất?', report_06, 'KHACHHANG,DONDATVE,CHITIETDOAN,MATHANGDOAN', 'Horizontal Bar'),
-    Report('4.7', 'Trung bình mỗi đơn có mua đồ ăn chứa bao nhiêu phần combo qua từng kênh đặt vé? Đơn không có combo nhưng có đồ ăn tính 0.', report_07, 'DONDATVE,CHITIETDOAN,MATHANGDOAN', 'Bar'),
-    Report('4.8', 'Thời gian xử lý lần thanh toán thành công bình quân của đơn có combo so với đơn chỉ mua mặt hàng lẻ theo phương thức thanh toán là bao lâu?', report_08, 'DONDATVE,CHITIETDOAN,MATHANGDOAN,LANTHANHTOAN', 'Grouped Bar'),
-    Report('4.9', 'Số phần bắp nước nằm trong đơn kết thúc do hủy hoặc hết hạn trước thanh toán là bao nhiêu, theo mặt hàng và lý do kết thúc đơn? Đây là nhu cầu chưa chuyển đổi, không phải thất thoát hàng.', report_09, 'DONDATVE,CHITIETDOAN,MATHANGDOAN,LICHSUTRANGTHAIDON', 'Stacked Bar'),
-    Report('4.10', 'Trong các đơn tại quầy có đồ ăn đã giao đủ và có lượt vào rạp thành công, tỷ lệ đơn giao đủ tất cả món trước lần soát thành công đầu tiên là bao nhiêu theo nhân viên lập đơn? Không quy kết nhân viên là người giao hàng.', report_10, 'NHANVIEN,DONDATVE,CHITIETDOAN,VEXEMPHIM,LUOTSOATVE', 'Bar'),
-]
+# Đăng ký đúng giao diện chung, không sửa app/crud/__init__.py.
+HANDLERS = {
+    'MATHANGDOAN': {"insert": insert_mathangdoan, "update": update_mathangdoan,
+                  "delete": delete_mathangdoan},
+    'CHITIETDOAN': {"insert": insert_chitietdoan, "update": update_chitietdoan,
+                  "delete": delete_chitietdoan},
+}
