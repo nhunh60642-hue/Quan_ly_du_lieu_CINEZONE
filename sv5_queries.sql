@@ -1,16 +1,7 @@
--- CINEZONE | Sinh viên 5 | MySQL 8.0.16+
--- Chạy cả file trong Workbench. NULL = tất cả. Năm lấy theo ngày bắt đầu suất.
--- Ví dụ thay NULL bằng 2025, 'P01', 'Tại quầy'. 5.3 dùng phòng quét thực tế.
--- Bộ lọc năm/phòng/kênh áp dụng khi đối tượng có thông tin tương ứng.
--- 5.6 và 5.10 không dùng kênh. 5.9 giữ nhóm khách chưa có đơn trên toàn bộ lịch sử.
--- 5.7 dùng năm của thời điểm nghiệp vụ; 5.10 dùng năm khởi chiếu với phim và năm suất với lỗi suất.
--- 5.10 bộ lọc phòng chỉ áp dụng lỗi suất, kiểm kê phim độc lập với phòng.
 USE mis_rap_phim_cinezone;
 SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci;
 SET @nam = NULL, @phong = NULL, @kenh = NULL;
 
--- 5.1 | Mốc đầu là sự kiện khởi tạo, mốc cuối là lần đầu thanh toán đủ.
--- Đo theo giây để không làm tròn nhầm các khoảng sát 2 và 5 phút.
 WITH moc AS (
     SELECT MaDon,
            MIN(CASE WHEN TrangThaiTruoc IS NULL THEN ThoiDiem END) AS Tao,
@@ -30,7 +21,6 @@ SELECT KenhDatVe, COUNT(*) AS SoDon, ROUND(AVG(Giay)/60,2) AS PhutTB,
        SUM(Giay>300) AS Tren5
 FROM tg GROUP BY KenhDatVe ORDER BY KenhDatVe;
 
--- 5.2 | Gộp số lần thử và số tiền thành công theo đơn trước khi đếm đơn.
 WITH thu AS (
     SELECT MaDon, COUNT(*) AS SoLanThu,
            SUM(CASE WHEN KetQua='Thành công' THEN SoTien ELSE 0 END) AS DaTra
@@ -51,7 +41,6 @@ SELECT SoLanThu, SoDon, ThanhCong, SoDon-ThanhCong AS ChuaThanhCong,
        SUM(SoDon) OVER () AS TongDonThuLai, SUM(ThanhCong) OVER () AS TongThanhCong
 FROM nhom ORDER BY SoLanThu;
 
--- 5.3 | Một lượt là một dòng LUOTSOATVE. Hạng 1 giữ cả các lý do đồng hạng.
 WITH dem AS (
     SELECT l.MaPhong, p.TenPhong, l.MaNhanVien, n.HoTen, l.LyDoTuChoi, COUNT(*) AS SoLuot
     FROM LUOTSOATVE l JOIN PHONGCHIEU p ON p.MaPhong=l.MaPhong
@@ -67,8 +56,6 @@ WITH dem AS (
 SELECT dem.*, DENSE_RANK() OVER (PARTITION BY MaPhong,MaNhanVien ORDER BY SoLuot DESC) AS XepHang
 FROM dem ORDER BY MaPhong,MaNhanVien,XepHang,LyDoTuChoi;
 
--- 5.4 | Một lỗi trùng = một cặp suất và ghế. Một lỗi sai phòng = một vé.
--- Kiểm tra sai phòng cho cả vé đã hủy hoặc hết hạn. Dòng 0 chỉ là tổng hợp.
 WITH loai AS (
     SELECT 'Trùng ghế' AS LoaiLoi UNION ALL SELECT 'Sai phòng'
 ), loi AS (
@@ -95,7 +82,6 @@ SELECT l.LoaiLoi, COUNT(x.MaSuat) OVER (PARTITION BY l.LoaiLoi) AS SoLoi,
        x.MaSuat,x.MaGhe,x.MaVe,x.PhongSuat,x.PhongGhe,x.SoVe
 FROM loai l LEFT JOIN loi x ON x.LoaiLoi=l.LoaiLoi ORDER BY l.LoaiLoi,x.MaSuat,x.MaGhe;
 
--- 5.5 | Một vé có thể vi phạm cả hai quy tắc. Tính cả hai ngày biên.
 WITH loai AS (
     SELECT 'Sai loại ghế' AS LoaiLoi UNION ALL SELECT 'Ngoài hiệu lực'
 ), ve AS (
@@ -118,7 +104,6 @@ SELECT l.LoaiLoi,COUNT(x.MaVe) OVER (PARTITION BY l.LoaiLoi) AS SoLoi,
        x.MaVe,x.MaDon,x.MaGhe,x.MaBangGia,x.LoaiThuc,x.LoaiGia,x.NgayDat,x.NgayBatDau,x.NgayKetThuc
 FROM loai l LEFT JOIN loi x ON x.LoaiLoi=l.LoaiLoi ORDER BY l.LoaiLoi,x.MaVe;
 
--- 5.6 | So sánh nửa khoảng [bắt đầu, kết thúc). Hai suất nối tiếp không trùng.
 SELECT p.MaPhong,p.TenPhong,a.MaSuat AS SuatA,b.MaSuat AS SuatB,
        GREATEST(a.ThoiGianBatDau,b.ThoiGianBatDau) AS TrungTu,
        LEAST(a.ThoiGianKetThuc,b.ThoiGianKetThuc) AS TrungDen,
@@ -132,8 +117,6 @@ WHERE a.TrangThai<>'Đã hủy' AND b.TrangThai<>'Đã hủy'
   AND (@phong IS NULL OR p.MaPhong=@phong)
 ORDER BY p.MaPhong,TrungTu;
 
--- 5.7 | Không có ngày lập lịch: dùng giờ bắt đầu suất làm mốc thay thế.
--- Đối chiếu vai trò chính hiện lưu, không suy diễn quyền kiêm nhiệm.
 WITH viec AS (
     SELECT 'Lập lịch' AS NghiepVu, s.MaSuat AS MaDoiTuong, s.MaNhanVien,
            s.ThoiGianBatDau AS ThoiDiem, 'Lập lịch' AS VaiTroCan,
@@ -155,8 +138,6 @@ WHERE (n.VaiTro<>v.VaiTroCan OR DATE(v.ThoiDiem)<n.NgayVaoLam)
   AND (@kenh IS NULL OR v.KenhDatVe=@kenh)
 ORDER BY n.MaNhanVien,v.ThoiDiem,v.MaDoiTuong;
 
--- 5.8 | Ảnh chụp tại cuối suất. NULL là chưa giao đủ, giao muộn cũng trễ hạn.
--- Tách riêng tỷ lệ còn thiếu tại thời điểm xem dữ liệu. Đếm dòng, không SUM(SoLuong).
 SELECT m.LoaiMatHang, COUNT(*) AS TongDong,
        SUM(c.ThoiDiemGiao IS NULL) AS ConThieu,
        SUM(IF(c.ThoiDiemGiao>s.ThoiGianKetThuc,1,0)) AS GiaoMuon,
@@ -171,7 +152,6 @@ WHERE d.TrangThai IN ('Đã thanh toán','Hoàn tất') AND s.TrangThai='Đã k�
   AND (@kenh IS NULL OR d.KenhDatVe=@kenh)
 GROUP BY m.LoaiMatHang ORDER BY TyLePct DESC,m.LoaiMatHang;
 
--- 5.9 | Tất cả đơn, kể cả đã hủy. Khách không có đơn là phân khúc riêng.
 WITH loai AS (
     SELECT 'Đơn trước đăng ký' AS Nhom UNION ALL SELECT 'Khách chưa có đơn'
 ), ds AS (
@@ -190,8 +170,6 @@ SELECT l.Nhom, COUNT(x.MaKhachHang) OVER (PARTITION BY l.Nhom) AS SoLuong,
        x.MaKhachHang,x.NgayDangKy,x.MaDon,x.ThoiDiemDat
 FROM loai l LEFT JOIN ds x ON x.Nhom=l.Nhom ORDER BY l.Nhom,x.MaKhachHang,x.MaDon;
 
--- 5.10 | Một phim nhiều thể loại xuất hiện ở từng nhóm. Đếm tổng trước khi nối.
--- Không có suất = chưa có bản ghi nào, gồm cả khi kiểm kê suất hủy.
 WITH loai AS (
     SELECT 'Phim thiếu thể loại' AS Nhom UNION ALL SELECT 'Phim không có suất'
     UNION ALL SELECT 'Suất ngoài kỳ chiếu'
