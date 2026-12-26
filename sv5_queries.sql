@@ -1,10 +1,3 @@
--- CINEZONE | Sinh viên 5 | MySQL 8.0.16+
--- Chạy cả file trong Workbench. NULL = tất cả. Năm lấy theo ngày bắt đầu suất.
--- Ví dụ thay NULL bằng 2025, 'P01', 'Tại quầy'. 5.3 dùng phòng quét thực tế.
--- Bộ lọc năm/phòng/kênh áp dụng khi đối tượng có thông tin tương ứng.
--- 5.6 và 5.10 không dùng kênh. 5.9 giữ nhóm khách chưa có đơn trên toàn bộ lịch sử.
--- 5.7 dùng năm của thời điểm nghiệp vụ; 5.10 dùng năm khởi chiếu với phim và năm suất với lỗi suất.
--- 5.10 bộ lọc phòng chỉ áp dụng lỗi suất, kiểm kê phim độc lập với phòng.
 USE mis_rap_phim_cinezone;
 SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci;
 SET @nam = NULL, @phong = NULL, @kenh = NULL;
